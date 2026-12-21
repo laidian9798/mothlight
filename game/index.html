@@ -1,0 +1,881 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOTHLIGHT — fly to the moon</title>
+<style>
+  html,body{margin:0;height:100%;background:#070d1f;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{width:min(100vw,177.78vh);height:min(56.25vw,100vh);display:block;background:#0B132B}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720" aria-label="MOTHLIGHT flight game"></canvas>
+<script>
+'use strict';
+/* MOTHLIGHT 趋光 — a brass moth-plane flies a lamplit country lane at night,
+   threading the halos of five street lamps on its way to the moon.
+   One file, canvas pseudo-3D, no assets, no network. Chase view: the moth
+   sits low-centre with a lit dashboard, the moon is pinned to the horizon
+   as the one fixed landmark, and the lane, fences and hedges stream past
+   underneath so the ground always reads as ground. */
+
+const W = 1280, H = 720;
+const cv = document.getElementById('c');
+const g = cv.getContext('2d');
+
+const INK = '#0B132B', BONE = '#E8E2D4', AMBER = '#E8A33D', MOTH = '#8A8577', RED = '#C1121F';
+const FOCAL = 540;                 // projection focal length, px
+const COURSE_END = 1560;           // z of the moonlit runway threshold
+const RING_R = 9.5;                // lamp-halo radius, world units
+
+/* The five lamp halos. Each is a street lamp whose light blooms into a ring;
+   fly through the ring for +100. Near a lamp its light tugs at the moth —
+   phototaxis as a handling quirk: helpful when centred, awkward when not. */
+const RINGS = [
+  { z: 280,  x: 0,   y: 17 },
+  { z: 540,  x: -13, y: 22 },
+  { z: 800,  x: 14,  y: 14 },
+  { z: 1060, x: -10, y: 25 },
+  { z: 1320, x: 6,   y: 18 },
+];
+/* Bats patrol sideways; webs hang still between the hedge-tops. Either one
+   costs a life on contact. They sit off the ideal line through the rings. */
+const BATS = [
+  { z: 410,  x: 9,   y: 20, amp: 10, ph: 0.0 },
+  { z: 670,  x: -4,  y: 15, amp: 12, ph: 2.1 },
+  { z: 930,  x: 4,   y: 24, amp: 11, ph: 4.0 },
+  { z: 1190, x: -14, y: 17, amp: 9,  ph: 1.2 },
+  { z: 1430, x: 10,  y: 21, amp: 12, ph: 5.3 },
+];
+const WEBS = [
+  { z: 475,  x: -16, y: 24, r: 8 },
+  { z: 735,  x: 16,  y: 12, r: 8 },
+  { z: 995,  x: -17, y: 15, r: 8 },
+  { z: 1255, x: 17,  y: 26, r: 8 },
+];
+
+function freshState() {
+  return {
+    mode: 'title',            // title | flying | won | down
+    t: 0, x: 0, y: 17, z: 0, vx: 0, vy: 0, speed: 27,
+    score: 0, lives: 3, ringsGot: 0,
+    ringState: RINGS.map(() => 'open'),   // open | got | missed
+    hitFlash: 0, invuln: 0, toast: '', toastT: 0, shake: 0,
+    pull: 0,                  // current lamp-light tug, for the HUD hint
+  };
+}
+let S = freshState();
+
+/* ---- projection -------------------------------------------------------
+   Camera rides behind and a little above the moth, easing toward it so the
+   world swings when you bank. The horizon stays put; the moon is drawn in
+   screen space pinned just above it, growing as the runway nears. */
+function camera(s) {
+  return { x: s.x * 0.58, y: 9 + s.y * 0.46, horizon: H * 0.44 - s.vy * 3.2 };
+}
+function project(s, wx, wy, wz) {
+  const cam = camera(s), dz = wz - s.z;
+  if (dz < 1.5) return null;
+  const k = FOCAL / dz;
+  return { x: W / 2 + (wx - cam.x) * k, y: cam.horizon - (wy - cam.y) * k, k, dz };
+}
+
+/* ---- simulation ------------------------------------------------------- */
+function batX(b, t) { return b.x + Math.sin(t * 1.7 + b.ph) * b.amp; }
+
+function step(s, dt, input) {
+  if (s.mode !== 'flying') return;
+  s.t += dt;
+  const prevZ = s.z;
+
+  // Steering: gentle acceleration, strong damping — a moth, not a missile.
+  s.vx += input.steer * 46 * dt;
+  s.vy += input.lift * 40 * dt;
+
+  // Lamp-light tug: the next open halo pulls the moth toward its centre.
+  s.pull = 0;
+  for (let i = 0; i < RINGS.length; i++) {
+    if (s.ringState[i] !== 'open') continue;
+    const r = RINGS[i], dz = r.z - s.z;
+    if (dz > 0 && dz < 85) {
+      const f = (1 - dz / 85) * 7.5;
+      s.vx += (r.x - s.x) * 0.045 * f * dt * 8;
+      s.vy += (r.y - s.y) * 0.045 * f * dt * 8;
+      s.pull = f;
+    }
+    break;
+  }
+
+  s.vx *= Math.pow(0.12, dt); s.vy *= Math.pow(0.10, dt);
+  s.vx = Math.max(-26, Math.min(26, s.vx));
+  s.vy = Math.max(-20, Math.min(20, s.vy));
+  s.x = Math.max(-34, Math.min(34, s.x + s.vx * dt));
+  s.y += s.vy * dt;
+  // Climbing bleeds speed, diving buys it back.
+  s.speed = Math.max(17, Math.min(40, 27 - s.vy * 0.55 + (input.lift < 0 ? 4 : 0)));
+  s.z += s.speed * dt;
+
+  if (s.y > 42) { s.y = 42; s.vy = Math.min(s.vy, 0); }
+  if (s.y <= 2.6) { s.y = 2.6; hurt(s, 'the lane'); s.vy = 9; }
+
+  // Crossing a halo's plane: inside the ring scores, outside misses.
+  RINGS.forEach((r, i) => {
+    if (s.ringState[i] !== 'open' || prevZ >= r.z || s.z < r.z) return;
+    const d = Math.hypot(s.x - r.x, s.y - r.y);
+    if (d <= RING_R) {
+      s.ringState[i] = 'got'; s.ringsGot++; s.score += 100;
+      toast(s, '+100  LAMP HALO ' + s.ringsGot + '/5'); chime(880);
+    } else {
+      s.ringState[i] = 'missed'; toast(s, 'halo missed — the moon still waits');
+    }
+  });
+
+  // Hazards bite when their plane is crossed inside their radius.
+  if (s.invuln <= 0) {
+    for (const b of BATS) {
+      if (prevZ < b.z && s.z >= b.z && Math.hypot(s.x - batX(b, s.t), s.y - b.y) < 5.2) {
+        hurt(s, 'a bat'); break;
+      }
+    }
+    if (s.invuln <= 0) for (const w of WEBS) {
+      if (prevZ < w.z && s.z >= w.z && Math.hypot(s.x - w.x, s.y - w.y) < w.r) {
+        hurt(s, 'a spider web'); break;
+      }
+    }
+  }
+
+  if (s.z >= COURSE_END && s.mode === 'flying') {
+    s.mode = 'won';
+    s.score += s.lives * 50;
+    chime(523); setTimeout(() => chime(784), 160); setTimeout(() => chime(1046), 320);
+  }
+
+  s.hitFlash = Math.max(0, s.hitFlash - dt * 1.6);
+  s.invuln = Math.max(0, s.invuln - dt);
+  s.shake = Math.max(0, s.shake - dt * 2.4);
+  s.toastT = Math.max(0, s.toastT - dt);
+}
+function hurt(s, what) {
+  if (s.invuln > 0 || s.mode !== 'flying') return;
+  s.lives--; s.hitFlash = 1; s.shake = 1; s.invuln = 2.2;
+  toast(s, 'clipped ' + what + ' — ' + (s.lives > 0 ? s.lives + (s.lives === 1 ? ' life' : ' lives') + ' left' : 'wings down'));
+  thud();
+  if (s.lives <= 0) s.mode = 'down';
+}
+function toast(s, msg) { s.toast = msg; s.toastT = 2.4; }
+
+function headingDeg(s) { return ((Math.round(s.vx * 2.4) % 360) + 360) % 360; }
+function altM(s) { return Math.round(s.y * 6); }
+function spdKmh(s) { return Math.round(s.speed * 4.2); }
+
+/* ---- tiny synth: two notes and a thud, M mutes ------------------------ */
+let audio = null, muted = false;
+function ensureAudio() {
+  if (!audio && !muted) { try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { /* silent */ } }
+  if (audio && audio.state === 'suspended') audio.resume();
+}
+function tone(freq, dur, type, gain) {
+  if (muted || !audio) return;
+  const o = audio.createOscillator(), gn = audio.createGain(), t = audio.currentTime;
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  gn.gain.setValueAtTime(gain, t);
+  gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(gn).connect(audio.destination); o.start(t); o.stop(t + dur);
+}
+function chime(f) { tone(f, 0.5, 'sine', 0.12); tone(f * 2, 0.3, 'sine', 0.04); }
+function thud() { tone(82, 0.35, 'triangle', 0.22); }
+
+/* ---- drawing helpers -------------------------------------------------- */
+function poly(pts, fill) {
+  g.beginPath(); g.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) g.lineTo(pts[i].x, pts[i].y);
+  g.closePath(); g.fillStyle = fill; g.fill();
+}
+function ellipse(x, y, rx, ry, rot, fill) {
+  g.beginPath(); g.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2);
+  g.fillStyle = fill; g.fill();
+}
+function line(x1, y1, x2, y2, stroke, width) {
+  g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2);
+  g.strokeStyle = stroke; g.lineWidth = width; g.lineCap = 'round'; g.stroke();
+}
+function text(str, x, y, size, fill, align, weight) {
+  g.font = (weight || 700) + ' ' + size + 'px Georgia, "Times New Roman", serif';
+  g.textAlign = align || 'left'; g.textBaseline = 'middle';
+  g.fillStyle = fill; g.fillText(str, x, y);
+}
+function mono(str, x, y, size, fill, align) {
+  g.font = '700 ' + size + 'px "Courier New", monospace';
+  g.textAlign = align || 'left'; g.textBaseline = 'middle';
+  g.fillStyle = fill; g.fillText(str, x, y);
+}
+// Deterministic scatter so hedges/trees/stars never swim between frames.
+function hash(n) { const v = Math.sin(n * 127.1 + 311.7) * 43758.5453; return v - Math.floor(v); }
+
+/* ---- sky, moon, stars -------------------------------------------------- */
+function drawSky(s) {
+  const cam = camera(s);
+  const grad = g.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#060B1E'); grad.addColorStop(0.42, INK);
+  grad.addColorStop(0.62, '#16264A'); grad.addColorStop(1, '#0A1428');
+  g.fillStyle = grad; g.fillRect(0, 0, W, H);
+
+  for (let i = 0; i < 150; i++) {
+    const sx = hash(i) * W, sy = hash(i + 500) * cam.horizon * 0.96;
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(s.t * 0.7 + i));
+    g.globalAlpha = tw * (sy < 60 ? 0.5 : 0.9);
+    g.fillStyle = BONE;
+    const r = hash(i + 900) > 0.92 ? 2.2 : 1.2;
+    g.fillRect(sx, sy, r, r);
+  }
+  g.globalAlpha = 1;
+
+  // The moon: fixed on the horizon, the one thing that never moves.
+  // It swells as the runway approaches — arrival you can watch coming.
+  const prog = Math.min(1, s.z / COURSE_END);
+  const mr = 96 + prog * 58;
+  const mx = W / 2 - camera(s).x * 3.2, my = cam.horizon - mr * 0.86;
+  const glow = g.createRadialGradient(mx, my, mr * 0.4, mx, my, mr * 3.1);
+  glow.addColorStop(0, 'rgba(232,226,212,0.34)');
+  glow.addColorStop(0.45, 'rgba(232,226,212,0.10)');
+  glow.addColorStop(1, 'rgba(232,226,212,0)');
+  g.fillStyle = glow; g.fillRect(mx - mr * 3.1, my - mr * 3.1, mr * 6.2, mr * 6.2);
+  ellipse(mx, my, mr, mr, 0, BONE);
+  ellipse(mx - mr * 0.34, my - mr * 0.22, mr * 0.16, mr * 0.13, 0.4, '#D8D0BC');
+  ellipse(mx + mr * 0.28, my + mr * 0.30, mr * 0.21, mr * 0.17, -0.3, '#DCD4C0');
+  ellipse(mx + mr * 0.42, my - mr * 0.38, mr * 0.10, mr * 0.08, 0, '#D8D0BC');
+  ellipse(mx - mr * 0.08, my + mr * 0.52, mr * 0.12, mr * 0.09, 0.2, '#DCD4C0');
+  // A sleepy face in the craters — the destination is friendly.
+  g.strokeStyle = 'rgba(90,84,66,0.55)'; g.lineWidth = Math.max(2, mr * 0.028); g.lineCap = 'round';
+  g.beginPath(); g.arc(mx - mr * 0.30, my - mr * 0.06, mr * 0.13, Math.PI * 0.15, Math.PI * 0.85); g.stroke();
+  g.beginPath(); g.arc(mx + mr * 0.30, my - mr * 0.06, mr * 0.13, Math.PI * 0.15, Math.PI * 0.85); g.stroke();
+  g.beginPath(); g.arc(mx, my + mr * 0.16, mr * 0.20, Math.PI * 0.2, Math.PI * 0.8); g.stroke();
+  ellipse(mx - mr * 0.52, my + mr * 0.18, mr * 0.11, mr * 0.06, 0, 'rgba(232,163,61,0.35)');
+  ellipse(mx + mr * 0.52, my + mr * 0.18, mr * 0.11, mr * 0.06, 0, 'rgba(232,163,61,0.35)');
+}
+
+/* ---- ground: lane, fences, hedges, trees ------------------------------ */
+function groundStrip(s, z0, z1, x0, x1, fill) {
+  const a = project(s, x0, 0, z0), b = project(s, x1, 0, z0);
+  const c = project(s, x1, 0, z1), d = project(s, x0, 0, z1);
+  if (a && b && c && d) poly([a, b, c, d], fill);
+}
+function drawGround(s) {
+  const cam = camera(s);
+  g.fillStyle = '#0D1B33'; g.fillRect(0, cam.horizon, W, H - cam.horizon);
+  // Distant hill silhouettes either side of the moon.
+  poly([{x:-40,y:cam.horizon+4},{x:180,y:cam.horizon-46},{x:430,y:cam.horizon+4}], '#0A1730');
+  poly([{x:W+40,y:cam.horizon+4},{x:W-200,y:cam.horizon-58},{x:W-460,y:cam.horizon+4}], '#0A1730');
+
+  const SEG = 26, first = Math.floor(s.z / SEG) * SEG;
+  for (let i = 26; i >= 0; i--) {
+    const z0 = first + i * SEG, z1 = z0 + SEG;
+    if (z1 - s.z < 2) continue;
+    const band = Math.floor(z0 / SEG) % 2 === 0;
+    groundStrip(s, z0, z1, -95, 95, band ? '#12233F' : '#10203A');       // fields
+    groundStrip(s, z0, z1, -34, -23, band ? '#16294A' : '#14263F');     // verge L
+    groundStrip(s, z0, z1, 23, 34, band ? '#16294A' : '#14263F');       // verge R
+    groundStrip(s, z0, z1, -8.5, 8.5, band ? '#3A4258' : '#343D52');   // the lane
+    if (band) groundStrip(s, z0 + 4, z0 + 15, -0.55, 0.55, 'rgba(232,226,212,0.75)'); // centre dashes
+    groundStrip(s, z0, z1, -8.9, -8.5, 'rgba(232,163,61,0.5)');
+    groundStrip(s, z0, z1, 8.5, 8.9, 'rgba(232,163,61,0.5)');
+  }
+  // Moonlit runway at the end of the lane: bone-white strip + threshold lamps.
+  if (COURSE_END - s.z < 700) {
+    groundStrip(s, COURSE_END - 60, COURSE_END + 130, -11, 11, '#B4AB94');
+    groundStrip(s, COURSE_END - 60, COURSE_END + 130, -11, -9.8, '#E8A33D');
+    groundStrip(s, COURSE_END - 60, COURSE_END + 130, 9.8, 11, '#E8A33D');
+    groundStrip(s, COURSE_END - 60, COURSE_END + 130, -0.6, 0.6, '#8A8577');
+    for (let i = 0; i < 6; i++) {
+      const zz = COURSE_END - 50 + i * 34;
+      for (const xx of [-11.8, 11.8]) {
+        const p = project(s, xx, 0.6, zz);
+        if (p) { ellipse(p.x, p.y, Math.max(2, 0.55 * p.k), Math.max(2, 0.55 * p.k), 0, AMBER); }
+      }
+    }
+  }
+
+  // Fences, hedges, trees — far to near so near ones overlap correctly.
+  const items = [];
+  const startK = Math.floor(s.z / 18);
+  for (let k = startK; k < startK + 42; k++) {
+    items.push({ z: k * 18, kind: 'fence', side: -1 });
+    items.push({ z: k * 18, kind: 'fence', side: 1 });
+    if (hash(k * 3) > 0.45) items.push({ z: k * 18 + 9, kind: 'bush', side: hash(k) > 0.5 ? 1 : -1, seed: k });
+    if (hash(k * 7) > 0.72) items.push({ z: k * 18 + 4, kind: 'tree', side: hash(k + 40) > 0.5 ? 1 : -1, seed: k });
+  }
+  items.sort((a, b) => b.z - a.z);
+  for (const it of items) {
+    if (it.z - s.z < 3 || it.z - s.z > 760) continue;
+    if (it.kind === 'fence') {
+      const x = it.side * 20;
+      const base = project(s, x, 0, it.z), top = project(s, x, 3.4, it.z);
+      const nxt = project(s, x, 3.4, it.z + 18), nxtLo = project(s, x, 1.9, it.z + 18);
+      const lo = project(s, x, 1.9, it.z);
+      if (!base || !top) continue;
+      if (nxt) line(top.x, top.y, nxt.x, nxt.y, 'rgba(138,133,119,0.85)', Math.max(1, 0.16 * top.k));
+      if (nxtLo && lo) line(lo.x, lo.y, nxtLo.x, nxtLo.y, 'rgba(138,133,119,0.6)', Math.max(1, 0.13 * top.k));
+      line(base.x, base.y, top.x, top.y, '#6E6A5E', Math.max(1.5, 0.34 * top.k));
+      ellipse(top.x, top.y, Math.max(1.5, 0.3 * top.k), Math.max(1.5, 0.3 * top.k), 0, '#8A8577');
+    } else if (it.kind === 'bush') {
+      const x = it.side * (26 + hash(it.seed) * 9);
+      const p = project(s, x, 0, it.z);
+      if (!p) continue;
+      const r = (2.6 + hash(it.seed + 9) * 2.2) * p.k;
+      ellipse(p.x, p.y - r * 0.55, r, r * 0.72, 0, '#14301F');
+      ellipse(p.x - r * 0.4, p.y - r * 0.85, r * 0.62, r * 0.5, 0, '#1A3D28');
+      ellipse(p.x + r * 0.45, p.y - r * 0.8, r * 0.55, r * 0.44, 0, '#173826');
+      if (hash(it.seed + 20) > 0.6) ellipse(p.x + r * 0.2, p.y - r * 0.9, Math.max(1.5, r * 0.07), Math.max(1.5, r * 0.07), 0, 'rgba(232,163,61,0.8)'); // firefly
+    } else {
+      const x = it.side * (40 + hash(it.seed) * 26);
+      const base = project(s, x, 0, it.z), top = project(s, x, 15 + hash(it.seed + 3) * 7, it.z);
+      if (!base || !top) continue;
+      line(base.x, base.y, top.x, top.y, '#0A1A12', Math.max(2, 0.8 * base.k));
+      const r = 6.5 * top.k;
+      ellipse(top.x, top.y, r, r * 1.15, 0, '#0E2A1A');
+      ellipse(top.x - r * 0.45, top.y + r * 0.35, r * 0.66, r * 0.8, 0, '#123420');
+      ellipse(top.x + r * 0.45, top.y + r * 0.3, r * 0.6, r * 0.72, 0, '#0C2818');
+    }
+  }
+}
+
+/* ---- lamps, halos, bats, webs ----------------------------------------- */
+function drawLampRing(s, r, state, idx) {
+  const c = project(s, r.x, r.y, r.z);
+  if (!c || c.dz > 780) return;
+  const rad = RING_R * c.k;
+  // The lamp post rises from the lane to the bottom of its own halo.
+  const foot = project(s, r.x, 0, r.z);
+  if (foot) {
+    line(foot.x, foot.y, c.x, c.y + rad, '#2A2E3A', Math.max(2, 0.5 * c.k));
+    line(foot.x, foot.y, c.x, c.y + rad, 'rgba(232,163,61,0.25)', Math.max(1, 0.16 * c.k));
+    ellipse(foot.x, foot.y, Math.max(2, 1.5 * c.k), Math.max(1, 0.4 * c.k), 0, 'rgba(232,163,61,0.30)');
+  }
+  const pulse = 1 + Math.sin(s.t * 2.6 + idx) * 0.025;
+  const col = state === 'got' ? 'rgba(160,220,170,' : state === 'missed' ? 'rgba(138,133,119,' : 'rgba(232,163,61,';
+  // Halo bloom, then the bright rim, then a dashed guide ring inside.
+  g.beginPath(); g.arc(c.x, c.y, rad * pulse, 0, Math.PI * 2);
+  g.strokeStyle = col + '0.16)'; g.lineWidth = Math.max(3, rad * 0.20); g.stroke();
+  g.beginPath(); g.arc(c.x, c.y, rad * pulse, 0, Math.PI * 2);
+  g.strokeStyle = col + '0.95)'; g.lineWidth = Math.max(2, rad * 0.055); g.stroke();
+  g.beginPath(); g.arc(c.x, c.y, rad * 0.86 * pulse, 0, Math.PI * 2);
+  g.setLineDash([Math.max(4, rad * 0.12), Math.max(4, rad * 0.09)]);
+  g.strokeStyle = col + '0.55)'; g.lineWidth = Math.max(1.5, rad * 0.03); g.stroke();
+  g.setLineDash([]);
+  // Bulb at the bottom of the ring, where post meets halo.
+  const by = c.y + rad * pulse;
+  const bg = g.createRadialGradient(c.x, by, 1, c.x, by, rad * 0.55);
+  bg.addColorStop(0, 'rgba(255,214,140,0.85)'); bg.addColorStop(1, 'rgba(232,163,61,0)');
+  g.fillStyle = bg; g.beginPath(); g.arc(c.x, by, rad * 0.55, 0, Math.PI * 2); g.fill();
+  ellipse(c.x, by, Math.max(2.5, rad * 0.075), Math.max(2.5, rad * 0.095), 0, '#FFE1A8');
+  if (state === 'open' && c.dz < 420 && c.dz > 140) {
+    mono('LAMP ' + (idx + 1), c.x, c.y - rad - 16, Math.max(11, Math.min(19, rad * 0.16)), 'rgba(232,226,212,0.92)', 'center');
+  }
+  if (state === 'got') text('✓', c.x, c.y, Math.max(16, rad * 0.5), 'rgba(170,230,180,0.9)', 'center');
+}
+
+function drawBat(s, b) {
+  const bx = batX(b, s.t), by = b.y + Math.sin(s.t * 3.1 + b.ph) * 1.6;
+  const p = project(s, bx, by, b.z);
+  if (!p || p.dz > 700) return;
+  const u = p.k;                       // one world unit in px here
+  const flap = Math.sin(s.t * 11 + b.ph * 3) * 0.85;
+  const span = 4.6 * u;
+  g.fillStyle = '#14101F';
+  for (const side of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(p.x, p.y);
+    g.quadraticCurveTo(p.x + side * span * 0.55, p.y - span * (0.42 + flap * 0.34), p.x + side * span, p.y - span * flap * 0.55);
+    g.quadraticCurveTo(p.x + side * span * 0.72, p.y + span * 0.10, p.x + side * span * 0.52, p.y + span * 0.02);
+    g.quadraticCurveTo(p.x + side * span * 0.34, p.y + span * 0.22, p.x, p.y + span * 0.16);
+    g.closePath(); g.fill();
+    g.strokeStyle = 'rgba(193,18,31,0.35)'; g.lineWidth = Math.max(1, u * 0.14); g.stroke();
+  }
+  ellipse(p.x, p.y + span * 0.05, span * 0.20, span * 0.27, 0, '#1C1628');
+  // Ears and red eyes: danger you can read at a glance.
+  poly([{x:p.x-span*0.16,y:p.y-span*0.16},{x:p.x-span*0.05,y:p.y-span*0.16},{x:p.x-span*0.13,y:p.y-span*0.36}], '#1C1628');
+  poly([{x:p.x+span*0.16,y:p.y-span*0.16},{x:p.x+span*0.05,y:p.y-span*0.16},{x:p.x+span*0.13,y:p.y-span*0.36}], '#1C1628');
+  if (p.dz < 320) {
+    ellipse(p.x - span * 0.08, p.y - span * 0.05, Math.max(1.6, span * 0.035), Math.max(1.6, span * 0.035), 0, RED);
+    ellipse(p.x + span * 0.08, p.y - span * 0.05, Math.max(1.6, span * 0.035), Math.max(1.6, span * 0.035), 0, RED);
+  }
+}
+
+function drawWeb(s, w) {
+  const c = project(s, w.x, w.y, w.z);
+  if (!c || c.dz > 700) return;
+  const rad = w.r * c.k;
+  g.strokeStyle = 'rgba(232,226,212,0.75)';
+  for (let i = 0; i < 8; i++) {
+    const a = i / 8 * Math.PI * 2 + 0.4;
+    line(c.x, c.y, c.x + Math.cos(a) * rad, c.y + Math.sin(a) * rad, 'rgba(232,226,212,0.65)', Math.max(1, rad * 0.018));
+  }
+  for (const f of [0.3, 0.55, 0.8, 1]) {
+    g.beginPath();
+    for (let i = 0; i <= 8; i++) {
+      const a = i / 8 * Math.PI * 2 + 0.4;
+      const sag = f * rad * (i % 2 ? 0.88 : 1);
+      const px = c.x + Math.cos(a) * sag, py = c.y + Math.sin(a) * sag;
+      if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.strokeStyle = 'rgba(232,226,212,0.8)'; g.lineWidth = Math.max(1, rad * 0.02); g.stroke();
+  }
+  // The spider, patient in the middle, red hourglass dot.
+  ellipse(c.x, c.y, Math.max(2.5, rad * 0.09), Math.max(3, rad * 0.12), 0, '#14101F');
+  ellipse(c.x, c.y + rad * 0.03, Math.max(1.4, rad * 0.035), Math.max(1.4, rad * 0.035), 0, RED);
+  for (let i = 0; i < 4; i++) {
+    const a = 0.6 + i * 0.5;
+    line(c.x, c.y, c.x - Math.cos(a) * rad * 0.24, c.y + Math.sin(a) * rad * 0.2, '#14101F', Math.max(1, rad * 0.025));
+    line(c.x, c.y, c.x + Math.cos(a) * rad * 0.24, c.y + Math.sin(a) * rad * 0.2, '#14101F', Math.max(1, rad * 0.025));
+  }
+}
+
+function drawWorldObjects(s) {
+  const objs = [];
+  RINGS.forEach((r, i) => objs.push({ z: r.z, fn: () => drawLampRing(s, r, s.ringState[i], i) }));
+  BATS.forEach(b => objs.push({ z: b.z, fn: () => drawBat(s, b) }));
+  WEBS.forEach(w => objs.push({ z: w.z, fn: () => drawWeb(s, w) }));
+  objs.sort((a, b) => b.z - a.z);
+  for (const o of objs) if (o.z - s.z > 4) o.fn();
+}
+
+/* ---- the moth-plane -----------------------------------------------------
+   Chase view, low centre, big enough to read: four moth wings with eye
+   spots, a brass fuselage, feathery antennae, a lit lantern on a prow arm
+   throwing a beam at the moon, and a dashboard of three glowing gauges
+   whose needles are the real altitude / speed / heading. It banks with
+   steering, flaps gently, and blinks out while invulnerable. */
+function drawMoth(s) {
+  if (s.invuln > 0 && s.mode === 'flying' && Math.floor(s.t * 9) % 2 === 0 && s.hitFlash < 0.4) {
+    g.globalAlpha = 0.45;
+  }
+  const bank = Math.max(-0.42, Math.min(0.42, s.vx * 0.016));
+  const bob = Math.sin(s.t * 2.2) * 5;
+  const cx = W / 2 + s.vx * 3.4;
+  const cy = H - 168 + bob - s.vy * 2.2;
+  const flap = Math.sin(s.t * 7.5) * 0.10;
+
+  g.save();
+  g.translate(cx, cy); g.rotate(bank);
+
+  // Lantern beam first, under everything: a warm cone toward the moon.
+  const beam = g.createLinearGradient(0, -118, 0, -430);
+  beam.addColorStop(0, 'rgba(255,205,120,0.22)');
+  beam.addColorStop(1, 'rgba(255,205,120,0)');
+  poly([{x:-13,y:-116},{x:13,y:-116},{x:120,y:-440},{x:-120,y:-440}], beam);
+
+  // Wings: hind pair lower and rounder, fore pair long and swept.
+  for (const side of [-1, 1]) {
+    g.save(); g.scale(side, 1); g.rotate(flap * side * -1);
+    // hind wing
+    g.beginPath();
+    g.moveTo(18, 26);
+    g.bezierCurveTo(96, 6, 168, 26, 178, 74);
+    g.bezierCurveTo(150, 118, 62, 112, 22, 72);
+    g.closePath();
+    g.fillStyle = '#6E695C'; g.fill();
+    g.strokeStyle = 'rgba(232,163,61,0.55)'; g.lineWidth = 3; g.stroke();
+    // fore wing
+    g.beginPath();
+    g.moveTo(14, -34);
+    g.bezierCurveTo(110, -86, 196, -74, 224, -30);
+    g.bezierCurveTo(196, 22, 84, 34, 20, 8);
+    g.closePath();
+    const wg = g.createLinearGradient(0, -80, 220, 30);
+    wg.addColorStop(0, '#9B9584'); wg.addColorStop(0.6, MOTH); wg.addColorStop(1, '#716C5E');
+    g.fillStyle = wg; g.fill();
+    g.strokeStyle = 'rgba(46,42,34,0.8)'; g.lineWidth = 3; g.stroke();
+    // Wing veins + scalloped amber edge spots + the eye spot.
+    g.strokeStyle = 'rgba(60,55,44,0.55)'; g.lineWidth = 2;
+    for (const [ex, ey] of [[206,-34],[178,-6],[128,12],[76,14]]) {
+      g.beginPath(); g.moveTo(24, -18); g.quadraticCurveTo(ex * 0.55, ey - 26, ex, ey); g.stroke();
+    }
+    for (let i = 0; i < 5; i++) {
+      ellipse(196 - i * 34, -18 + i * 9, 7, 5, 0.5, 'rgba(232,163,61,0.75)');
+    }
+    ellipse(138, -34, 21, 15, -0.35, '#3E3A30');
+    ellipse(138, -34, 13, 9, -0.35, AMBER);
+    ellipse(138, -34, 6, 4.5, -0.35, '#241F16');
+    ellipse(112, 58, 13, 10, 0.4, 'rgba(62,58,48,0.9)');
+    ellipse(112, 58, 6, 4.5, 0.4, 'rgba(232,163,61,0.85)');
+    g.restore();
+  }
+
+  // Tail: fan of moth-grey feathers over a brass rudder.
+  for (let i = -2; i <= 2; i++) {
+    g.save(); g.rotate(i * 0.22);
+    ellipse(0, 118, 15, 44, 0, i % 2 ? '#7B7668' : '#8A8577');
+    g.restore();
+  }
+  ellipse(0, 96, 12, 30, 0, '#B07F2E');
+
+  // Fuselage: riveted brass teardrop, nose away from us (up-screen).
+  const fg = g.createLinearGradient(-40, 0, 40, 0);
+  fg.addColorStop(0, '#8A5E20'); fg.addColorStop(0.38, '#D9A44A');
+  fg.addColorStop(0.55, '#F0C26E'); fg.addColorStop(1, '#8A5E20');
+  g.beginPath();
+  g.moveTo(0, -104);
+  g.bezierCurveTo(38, -78, 44, -10, 34, 58);
+  g.bezierCurveTo(26, 104, 12, 122, 0, 122);
+  g.bezierCurveTo(-12, 122, -26, 104, -34, 58);
+  g.bezierCurveTo(-44, -10, -38, -78, 0, -104);
+  g.closePath(); g.fillStyle = fg; g.fill();
+  g.strokeStyle = 'rgba(70,48,14,0.9)'; g.lineWidth = 3; g.stroke();
+  // Panel bands + rivets.
+  for (const yy of [-58, -6, 46, 88]) {
+    g.beginPath(); g.ellipse(0, yy, 38 - Math.abs(yy) * 0.13, 9, 0, 0.15 * Math.PI, 0.85 * Math.PI);
+    g.strokeStyle = 'rgba(90,62,18,0.65)'; g.lineWidth = 2.5; g.stroke();
+  }
+  g.fillStyle = 'rgba(70,48,14,0.8)';
+  for (let i = 0; i < 7; i++) { ellipse(-30 + i * 10, 46 + Math.sin(i) * 2, 2, 2, 0, 'rgba(70,48,14,0.8)'); }
+
+  // Cockpit canopy with the pilot moth's head and antennae.
+  ellipse(0, -52, 27, 36, 0, '#1B2B4A');
+  ellipse(-8, -66, 11, 18, -0.4, 'rgba(190,220,255,0.35)');
+  g.strokeStyle = '#5E4312'; g.lineWidth = 4;
+  g.beginPath(); g.ellipse(0, -52, 27, 36, 0, 0, Math.PI * 2); g.stroke();
+  ellipse(0, -44, 15, 14, 0, '#CFC6AE');                    // pilot head
+  ellipse(-6, -47, 3.4, 4.4, 0, '#241F16');                 // eyes
+  ellipse(6, -47, 3.4, 4.4, 0, '#241F16');
+  ellipse(-6, -49, 1.2, 1.4, 0, BONE); ellipse(6, -49, 1.2, 1.4, 0, BONE);
+  for (const side of [-1, 1]) {                              // feathery antennae
+    g.strokeStyle = '#E8D9B0'; g.lineWidth = 3; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(side * 7, -56);
+    g.quadraticCurveTo(side * 34, -92, side * 58, -88); g.stroke();
+    g.lineWidth = 1.6;
+    for (let i = 1; i <= 6; i++) {
+      const t = i / 7, ax = side * (7 + t * 48), ay = -56 - Math.sin(t * Math.PI * 0.62) * 34;
+      line(ax, ay, ax + side * 7, ay - 8, 'rgba(232,217,176,0.85)', 1.6);
+      line(ax, ay, ax + side * 8, ay + 3, 'rgba(232,217,176,0.6)', 1.4);
+    }
+    ellipse(side * 60, -88, 5, 5, 0, AMBER);
+  }
+  // Scarf streaming in the slipstream.
+  g.beginPath();
+  const sway = Math.sin(s.t * 6) * 7;
+  g.moveTo(-12, -32);
+  g.quadraticCurveTo(-52, -22 + sway, -74, 2 + sway);
+  g.quadraticCurveTo(-50, 8 + sway, -18, -8);
+  g.closePath(); g.fillStyle = RED; g.fill();
+
+  // Prow lantern: brass cage, amber heart, on an arm over the nose.
+  line(0, -96, 0, -128, '#5E4312', 5);
+  const lg = g.createRadialGradient(0, -140, 2, 0, -140, 58);
+  lg.addColorStop(0, 'rgba(255,220,150,0.95)');
+  lg.addColorStop(0.35, 'rgba(232,163,61,0.55)');
+  lg.addColorStop(1, 'rgba(232,163,61,0)');
+  g.fillStyle = lg; g.beginPath(); g.arc(0, -140, 58, 0, Math.PI * 2); g.fill();
+  ellipse(0, -140, 15, 19, 0, '#FFD98C');
+  g.strokeStyle = '#5E4312'; g.lineWidth = 3;
+  g.beginPath(); g.ellipse(0, -140, 15, 19, 0, 0, Math.PI * 2); g.stroke();
+  line(-15, -140, 15, -140, '#5E4312', 2.5);
+  line(0, -159, 0, -121, '#5E4312', 2.5);
+  poly([{x:-11,y:-158},{x:11,y:-158},{x:0,y:-172}], '#8A5E20');
+  ellipse(0, -140, 5.5, 8, 0, '#FFF3D0');
+
+  // Dashboard: dark panel, three lit gauges with live needles.
+  g.beginPath();
+  g.moveTo(-58, 58); g.quadraticCurveTo(0, 32, 58, 58);
+  g.lineTo(52, 106); g.quadraticCurveTo(0, 122, -52, 106);
+  g.closePath();
+  g.fillStyle = '#241C10'; g.fill();
+  g.strokeStyle = AMBER; g.lineWidth = 2.5; g.stroke();
+  const gauges = [
+    { x: -30, y: 78, label: 'ALT', frac: s.y / 42 },
+    { x: 0,   y: 70, label: 'SPD', frac: (s.speed - 17) / 23 },
+    { x: 30,  y: 78, label: 'HDG', frac: 0.5 + s.vx / 60 },
+  ];
+  for (const ga of gauges) {
+    ellipse(ga.x, ga.y, 13.5, 13.5, 0, '#FFF0C8');
+    g.strokeStyle = '#8A5E20'; g.lineWidth = 2.5;
+    g.beginPath(); g.arc(ga.x, ga.y, 13.5, 0, Math.PI * 2); g.stroke();
+    for (let i = 0; i <= 4; i++) {
+      const a = Math.PI * 0.75 + i * Math.PI * 1.5 / 4;
+      line(ga.x + Math.cos(a) * 10, ga.y + Math.sin(a) * 10,
+           ga.x + Math.cos(a) * 12.5, ga.y + Math.sin(a) * 12.5, '#5E4312', 1.6);
+    }
+    const na = Math.PI * 0.75 + Math.max(0, Math.min(1, ga.frac)) * Math.PI * 1.5;
+    line(ga.x, ga.y, ga.x + Math.cos(na) * 10.5, ga.y + Math.sin(na) * 10.5, RED, 2.6);
+    ellipse(ga.x, ga.y, 2.4, 2.4, 0, '#241C10');
+    mono(ga.label, ga.x, ga.y + 19, 8.5, AMBER, 'center');
+  }
+  // Little indicator lamps under the gauges.
+  for (let i = 0; i < 3; i++) {
+    ellipse(-16 + i * 16, 103, 3.6, 3.6, 0, i < s.lives ? '#FFD98C' : '#4A3A20');
+  }
+
+  // Skid legs.
+  line(-22, 96, -34, 132, '#5E4312', 5);
+  line(22, 96, 34, 132, '#5E4312', 5);
+  line(-48, 134, -20, 134, '#8A5E20', 5);
+  line(20, 134, 48, 134, '#8A5E20', 5);
+
+  g.restore();
+  g.globalAlpha = 1;
+}
+
+/* ---- HUD ----------------------------------------------------------------
+   Brass-and-bone instrument tape: altitude / speed / heading top-left,
+   score + lives + halos top-right, compass strip top-centre, course
+   progress along the bottom with lamp dots and the moon at the end. */
+function panel(x, y, w, h, danger) {
+  g.beginPath(); g.roundRect(x, y, w, h, 12);
+  g.fillStyle = 'rgba(7,13,31,0.72)'; g.fill();
+  g.strokeStyle = danger ? RED : 'rgba(232,163,61,0.75)';
+  g.lineWidth = danger ? 3 : 2; g.stroke();
+}
+function drawHUD(s) {
+  const danger = s.lives === 1 && s.mode === 'flying';
+  // Left: flight instruments.
+  panel(22, 20, 238, 104, danger);
+  mono('ALT  ' + String(altM(s)).padStart(3, '0') + ' m', 40, 46, 24, BONE);
+  mono('SPD  ' + spdKmh(s) + ' km/h', 40, 76, 24, BONE);
+  mono('HDG  ' + String(headingDeg(s)).padStart(3, '0') + '°', 40, 106, 24, AMBER);
+  // Right: score, lives, halos.
+  panel(W - 260, 20, 238, 104, danger);
+  mono('SCORE ' + s.score, W - 242, 46, 24, BONE);
+  mono('HALOS ' + s.ringsGot + '/5', W - 242, 76, 21, AMBER);
+  for (let i = 0; i < 3; i++) {
+    const lx = W - 228 + i * 44, ly = 106, alive = i < s.lives;
+    ellipse(lx - 8, ly - 2, 9, 5.5, -0.5, alive ? MOTH : 'rgba(138,133,119,0.25)');
+    ellipse(lx + 8, ly - 2, 9, 5.5, 0.5, alive ? MOTH : 'rgba(138,133,119,0.25)');
+    ellipse(lx, ly + 2, 4, 7, 0, alive ? AMBER : 'rgba(138,133,119,0.25)');
+  }
+  mono(danger ? 'ONE LIFE!' : 'LIVES', W - 40, 106, 16, danger ? '#FF6B6B' : 'rgba(232,226,212,0.75)', 'right');
+
+  // Compass strip: the moon is due north (000), needle slides with bank.
+  const cw = 340, cx0 = W / 2 - cw / 2;
+  panel(cx0, 20, cw, 40, false);
+  const off = -s.vx * 3.2;
+  for (let d = -60; d <= 60; d += 15) {
+    if (Math.abs(d) === 15) continue;
+    const x = W / 2 + d * 3.1 + off;
+    if (x < cx0 + 12 || x > cx0 + cw - 12) continue;
+    const lab = d === 0 ? 'N · MOON' : String(((d % 360) + 360) % 360).padStart(3, '0');
+    mono(lab, x, 40, d === 0 ? 16 : 13, d === 0 ? AMBER : 'rgba(232,226,212,0.7)', 'center');
+  }
+  poly([{x:W/2-7,y:64},{x:W/2+7,y:64},{x:W/2,y:74}], AMBER);
+
+  // Course progress: lane line, five lamp dots, moon at the end.
+  const py = H - 26, px0 = 420, px1 = W - 340;
+  line(px0, py, px1, py, 'rgba(232,226,212,0.35)', 3);
+  RINGS.forEach((r, i) => {
+    const x = px0 + (r.z / COURSE_END) * (px1 - px0);
+    ellipse(x, py, 7, 7, 0, s.ringState[i] === 'got' ? '#A8DCB0' : s.ringState[i] === 'missed' ? '#55504A' : AMBER);
+    ellipse(x, py, 3, 3, 0, INK);
+  });
+  ellipse(px1 + 26, py, 13, 13, 0, BONE);
+  ellipse(px1 + 22, py - 3, 3, 2.4, 0, '#D8D0BC');
+  const mxp = px0 + Math.min(1, s.z / COURSE_END) * (px1 - px0);
+  poly([{x:mxp,y:py-16},{x:mxp-8,y:py-4},{x:mxp+8,y:py-4}], AMBER);
+  mono('LANE', px0 - 14, py, 13, 'rgba(232,226,212,0.6)', 'right');
+  mono('MOON', px1 + 48, py, 13, 'rgba(232,226,212,0.85)');
+
+  // Lamp-pull hint while a halo is tugging.
+  if (s.pull > 1.2 && s.mode === 'flying') {
+    mono('~ lamp-light pulls you in ~', W / 2, 88, 16, 'rgba(255,214,140,0.95)', 'center');
+  }
+  // Toast.
+  if (s.toastT > 0) {
+    g.globalAlpha = Math.min(1, s.toastT);
+    g.shadowColor = 'rgba(4,8,20,0.9)'; g.shadowBlur = 10; g.shadowOffsetY = 3;
+    const dangerToast = /BAT|clipped|wings/.test(s.toast);
+    text(s.toast, W / 2, 128, 40, s.toast.startsWith('+') ? '#FFD98C' : dangerToast ? '#FF8A8A' : BONE, 'center');
+    g.shadowBlur = 0; g.shadowOffsetY = 0;
+    g.globalAlpha = 1;
+  }
+  // Controls, small, bottom-left.
+  mono('A/D steer · W climb · S dive · M mute', 22, H - 26, 15, 'rgba(232,226,212,0.62)');
+}
+
+/* ---- title / end panels ------------------------------------------------- */
+function drawTitle(s) {
+  g.shadowColor = 'rgba(4,8,20,0.85)'; g.shadowBlur = 12; g.shadowOffsetY = 4;
+  text('MOTHLIGHT', 60, 192, 70, BONE);
+  text('趋 光', 68, 252, 34, AMBER);
+  text('A brass moth, five street lamps, and the moon.', 66, 300, 21, 'rgba(232,226,212,0.92)', 'left', 400);
+  text('Thread each lamp halo for +100 — its light will tug at your wings.', 66, 330, 21, 'rgba(232,226,212,0.92)', 'left', 400);
+  text('Dodge the bats and the webs. Three lives. Land on the moonlight.', 66, 360, 21, 'rgba(232,226,212,0.92)', 'left', 400);
+  panel(64, 392, 430, 64, false);
+  mono('ENTER  take off', 88, 416, 23, AMBER);
+  mono('A/D or mouse steer · W/S climb & dive', 88, 442, 16, 'rgba(232,226,212,0.85)');
+  g.shadowBlur = 0; g.shadowOffsetY = 0;
+}
+function drawEnd(s) {
+  const won = s.mode === 'won';
+  panel(W / 2 - 300, 150, 600, 252, !won);
+  if (won) {
+    text('MOON REACHED', W / 2, 212, 58, BONE, 'center');
+    text('The moth folds its wings on the moonlight runway.', W / 2, 262, 21, 'rgba(232,226,212,0.92)', 'center', 400);
+  } else {
+    text('WINGS DOWN', W / 2, 212, 58, '#FF8A8A', 'center');
+    text('The lane keeps its lamps. The moon keeps waiting.', W / 2, 262, 21, 'rgba(232,226,212,0.92)', 'center', 400);
+  }
+  mono('halos ' + s.ringsGot + '/5   lives left ' + Math.max(0, s.lives), W / 2, 306, 22, AMBER, 'center');
+  mono('SCORE  ' + s.score, W / 2, 342, 34, BONE, 'center');
+  mono('R  fly again', W / 2, 380, 19, 'rgba(232,226,212,0.8)', 'center');
+}
+
+/* ---- frame -------------------------------------------------------------- */
+function render(s) {
+  g.save();
+  if (s.shake > 0) g.translate((hash(Math.floor(s.t * 40)) - 0.5) * 14 * s.shake,
+                               (hash(Math.floor(s.t * 40) + 9) - 0.5) * 10 * s.shake);
+  drawSky(s);
+  drawGround(s);
+  drawWorldObjects(s);
+  drawMoth(s);
+  g.restore();
+  // Danger / damage vignette over everything but the HUD.
+  const danger = s.lives === 1 && s.mode === 'flying';
+  const v = Math.max(s.hitFlash * 0.55, danger ? 0.30 + Math.sin(s.t * 4) * 0.08 : 0);
+  if (v > 0.01) {
+    const vg = g.createRadialGradient(W/2, H/2, H * 0.34, W/2, H/2, H * 0.78);
+    vg.addColorStop(0, 'rgba(193,18,31,0)');
+    vg.addColorStop(1, 'rgba(193,18,31,' + v.toFixed(3) + ')');
+    g.fillStyle = vg; g.fillRect(0, 0, W, H);
+  }
+  drawHUD(s);
+  if (s.mode === 'title') drawTitle(s);
+  if (s.mode === 'won' || s.mode === 'down') drawEnd(s);
+}
+
+/* ---- input & main loop --------------------------------------------------- */
+const keys = {};
+let mouseX = null, mouseY = null;
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(e.key.toLowerCase())) e.preventDefault();
+  ensureAudio();
+  if (e.key === 'Enter' && S.mode === 'title') S.mode = 'flying';
+  if ((e.key === 'r' || e.key === 'R') && (S.mode === 'won' || S.mode === 'down')) { S = freshState(); S.mode = 'flying'; }
+  if (e.key === 'm' || e.key === 'M') { muted = !muted; if (muted && audio) audio.close(), audio = null; }
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener('mousemove', e => {
+  const r = cv.getBoundingClientRect();
+  mouseX = (e.clientX - r.left) / r.width; mouseY = (e.clientY - r.top) / r.height;
+});
+cv.addEventListener('click', () => {
+  ensureAudio();
+  if (S.mode === 'title') S.mode = 'flying';
+  else if (S.mode === 'won' || S.mode === 'down') { S = freshState(); S.mode = 'flying'; }
+});
+function readInput() {
+  let steer = 0, lift = 0;
+  if (keys['a'] || keys['arrowleft']) steer -= 1;
+  if (keys['d'] || keys['arrowright']) steer += 1;
+  if (keys['w'] || keys[' '] || keys['arrowup']) lift += 1;
+  if (keys['s'] || keys['arrowdown']) lift -= 1;
+  if (steer === 0 && mouseX !== null) steer = Math.max(-1, Math.min(1, (mouseX - 0.5) * 2.6));
+  if (lift === 0 && mouseY !== null) lift = Math.max(-1, Math.min(1, (0.52 - mouseY) * 2.4));
+  return { steer, lift };
+}
+
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+if (shot) {
+  S = stagedShot(Number(shot));
+  render(S);
+} else if (params.get('selftest')) {
+  const lines = selftest();
+  document.title = lines[0];
+  render(S);
+  panel(240, 120, 800, 60 + lines.length * 30, false);
+  lines.forEach((ln, i) => mono(ln, 270, 160 + i * 30, 19, i === 0 ? AMBER : BONE));
+} else {
+  let last = performance.now();
+  const frame = now => {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (S.mode === 'title') { S.t += dt; S.z += dt * 6; if (S.z > 120) S.z = 0; }
+    step(S, dt, readInput());
+    render(S);
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
+/* ---- deterministic screenshot states --------------------------------------
+   ?shot=1 takeoff title · 2 threading a halo (+100) · 3 bat, one life ·
+   4 moon reached. Fixed time and state, so the four frames are stable. */
+function stagedShot(n) {
+  const s = freshState();
+  s.t = 3.7;
+  if (n === 1) {
+    s.mode = 'title'; s.z = 60; s.x = 0; s.y = 17; s.speed = 27;
+  } else if (n === 2) {
+    s.mode = 'flying'; s.z = RINGS[1].z - 46; s.x = RINGS[1].x + 2; s.y = RINGS[1].y - 1;
+    s.vx = -3; s.speed = 29; s.score = 200; s.ringsGot = 2;
+    s.ringState[0] = 'got'; s.pull = 4;
+    toast(s, '+100  LAMP HALO 2/5');
+  } else if (n === 3) {
+    s.mode = 'flying'; s.z = BATS[2].z - 30; s.x = batX(BATS[2], s.t) - 3; s.y = BATS[2].y - 2;
+    s.vx = 9; s.vy = 4; s.speed = 34; s.score = 300; s.ringsGot = 3; s.lives = 1;
+    s.ringState[0] = s.ringState[1] = s.ringState[2] = 'got';
+    s.hitFlash = 0.55; s.shake = 0.25;
+    toast(s, 'BAT!  one life left');
+  } else {
+    s.mode = 'won'; s.z = COURSE_END - 110; s.x = 0; s.y = 13; s.speed = 22;
+    s.score = 650; s.ringsGot = 5; s.lives = 3;
+    s.ringState = RINGS.map(() => 'got');
+  }
+  return s;
+}
+
+/* ---- self-test: ?selftest=1 ----------------------------------------------
+   Projection sanity, halo scoring, hazard collision, the win, and a full
+   autopilot flight that steers ring to ring and must reach the moon. */
+function selftest() {
+  const out = [];
+  const ok = (name, cond) => out.push((cond ? 'PASS ' : 'FAIL ') + name);
+
+  const s0 = freshState(); s0.mode = 'flying';
+  const ahead = project(s0, 0, 17, 200), near = project(s0, 0, 17, 60);
+  ok('projection: nearer is bigger, centre stays centred',
+     ahead && near && near.k > ahead.k && Math.abs(ahead.x - W / 2) < 1);
+  ok('projection: behind camera is culled', project(s0, 0, 17, -5) === null);
+
+  const s1 = freshState(); s1.mode = 'flying';
+  s1.z = RINGS[0].z - 1; s1.x = RINGS[0].x; s1.y = RINGS[0].y;
+  for (let i = 0; i < 20 && s1.ringState[0] === 'open'; i++) step(s1, 0.05, { steer: 0, lift: 0 });
+  ok('halo: centred crossing scores +100', s1.ringState[0] === 'got' && s1.score === 100);
+
+  const s2 = freshState(); s2.mode = 'flying';
+  s2.z = RINGS[0].z - 1; s2.x = RINGS[0].x + 25; s2.y = RINGS[0].y;
+  for (let i = 0; i < 20 && s2.ringState[0] === 'open'; i++) step(s2, 0.05, { steer: 0, lift: 0 });
+  ok('halo: wide crossing misses, no points', s2.ringState[0] === 'missed' && s2.score === 0);
+
+  const s3 = freshState(); s3.mode = 'flying';
+  s3.z = BATS[0].z - 1; s3.t = 1.0; s3.x = batX(BATS[0], 1.05); s3.y = BATS[0].y;
+  for (let i = 0; i < 20 && s3.lives === 3; i++) step(s3, 0.05, { steer: 0, lift: 0 });
+  ok('bat: contact costs a life', s3.lives === 2);
+
+  const s4 = freshState(); s4.mode = 'flying'; s4.z = COURSE_END - 2; s4.lives = 2;
+  for (let i = 0; i < 20 && s4.mode === 'flying'; i++) step(s4, 0.05, { steer: 0, lift: 0 });
+  ok('win: crossing the threshold ends the flight with life bonus',
+     s4.mode === 'won' && s4.score === 100);
+
+  // Autopilot: aim at each open halo in turn, then at the moon runway.
+  const s5 = freshState(); s5.mode = 'flying';
+  let guard = 0;
+  while (s5.mode === 'flying' && guard++ < 20000) {
+    let tx = 0, ty = 16;
+    for (let i = 0; i < RINGS.length; i++) {
+      if (s5.ringState[i] === 'open') { tx = RINGS[i].x; ty = RINGS[i].y; break; }
+    }
+    const steer = Math.max(-1, Math.min(1, (tx - s5.x) * 0.09 - s5.vx * 0.03));
+    const lift = Math.max(-1, Math.min(1, (ty - s5.y) * 0.10 - s5.vy * 0.03));
+    step(s5, 1 / 60, { steer, lift });
+  }
+  ok('autopilot: full course to the moon (halos ' + s5.ringsGot + '/5, lives ' + s5.lives + ', score ' + s5.score + ')',
+     s5.mode === 'won' && s5.ringsGot >= 4);
+
+  const failed = out.filter(l => l.startsWith('FAIL')).length;
+  out.unshift('SELFTEST ' + (failed ? 'FAIL ' + failed : 'PASS') + ' (' + (out.length) + ' checks)');
+  return out;
+}
+</script>
+</body>
+</html>
